@@ -1,0 +1,33 @@
+{
+  "name": "seventh-sem",
+  "version": "1.0.0",
+  "description": "Khatavision - Udhar Ledger & Receipt Scanner",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"npm run server\" \"npm run client\"",
+    "client": "npm --prefix my-react-app run dev",
+    "server": "node server/server.js",
+    "start": "node server/server.js",
+    "build": "npm --prefix my-react-app run build",
+    "preview": "npm --prefix my-react-app run preview",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "mongodb": "^6.13.0",
+    "mongoose": "^8.24.5"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "keywords": [
+    "khata",
+    "react",
+    "vite",
+    "mongodb"
+  ],
+  "author": "",
+  "license": "ISC"
+}

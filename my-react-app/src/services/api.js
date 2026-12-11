@@ -17,8 +17,11 @@ export const logout = () => request('/auth/logout',{method:'POST'});
 export async function getDBHealth(){try{return await request('/health')}catch{return {status:'offline',database:{isConnected:false,state:'offline'}}}}
 export const getShopsFromDB = () => request('/shops');
 export const createShopInDB = (name) => request('/shops',{method:'POST',body:JSON.stringify({name})});
+export const updateShopInDB = (id, name) => request(`/shops/${id}`,{method:'PUT',body:JSON.stringify({name})});
 export const deleteShopFromDB = (id) => request(`/shops/${id}`,{method:'DELETE'});
 export const addTransactionToDB = (shopId,transaction) => request(`/shops/${shopId}/transactions`,{method:'POST',body:JSON.stringify(transaction)});
+export const updateTransactionInDB = (shopId,txnId,transaction) => request(`/shops/${shopId}/transactions/${txnId}`,{method:'PUT',body:JSON.stringify(transaction)});
+export const assignTransactionCustomerAPI = (shopId,txnId,customerId) => request(`/shops/${shopId}/transactions/${txnId}/customer`,{method:'PATCH',body:JSON.stringify({customerId})});
 export const deleteTransactionFromDB = (shopId,txnId) => request(`/shops/${shopId}/transactions/${txnId}`,{method:'DELETE'});
 
 export const updatePreferencesAPI = (preferences) => request('/auth/preferences',{method:'PUT',body:JSON.stringify(preferences)});

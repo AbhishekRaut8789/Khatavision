@@ -714,7 +714,7 @@ app.get(
       const totalBilled = bills.reduce((sum, bill) => sum + Number(bill.total || 0), 0);
       const totalPaid = payments.reduce((sum, payment) => sum + Number(payment.total || 0), 0);
 
-           const owner = await req.db.collection('users').findOne(
+      const owner = await req.db.collection('users').findOne(
         { _id: shop.ownerId },
         { projection: { countryCode: 1, currency: 1, locale: 1 } }
       );
@@ -742,27 +742,30 @@ app.get(
 // -------------------- RECEIPT OCR: OCR.SPACE --------------------
 
 // Groups OCR lines by product name, so it works when OCR splits each row
-// across several lines and when "₹" is misread as "*", "$" or similar.
+// Groups OCR lines by product name and also parses single-line "Item Qty Rate Total" rows.
+// Handles cases where "₹" is misread as "*", "$" or similar.
 function parseReceiptText(rawText) {
   const text = String(rawText || '');
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
   const numbersIn = line =>
-    (line.replace(/,/g, '').replace(/[^\d.]+/g, ' ').match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    (line.replace(/,/g, '').replace(/[^\d.]+/g, ' ').match(/\d+(?:\.\d+)?/g) || [])
+      .map(Number)
+      .filter(n => Number.isFinite(n));
 
   const hasLetters = line => /[A-Za-z]{2,}/.test(line);
 
   const isMetadata = line =>
-    /\b(phone|mobile|fssai|bill|invoice|receipt|customer|payment|transaction|thank|visit|particulars|rate|qty|quantity|amount|time|date)\b/i.test(line);
+    /\b(phone|mobile|mob|tel|gstin|gst|fssai|bill\s*no|invoice|receipt|customer|cust|payment|transaction|thank|visit|particulars|description|items?|rate|qty|quantity|amount|time|date|cash|upi|card|address|shop|store|welcome)\b/i.test(line);
 
   const isTaxOrTotal = line =>
-    /^(total|sub\s*total|net|net\s*amount|cgst|sgst|igst|tax)\b/i.test(line);
+    /^(grand\s*total|sub\s*total|net\s*(?:amount|payable|total|amt)?|total(?:\s*(?:amount|amt|due|payable))?|balance(?:\s*due)?|cgst|sgst|igst|tax|discount|round\s*off)\b/i.test(line);
 
-  const isProductName = line => /^[A-Za-z][A-Za-z0-9 &'.-]{1,35}$/.test(line);
+  const isProductName = line => /^[A-Za-z][A-Za-z0-9 &'.()/-]{1,40}$/.test(line);
 
-  // Only read between the "Particulars" header and the "Total" line.
-  const startIdx = lines.findIndex(l => /particulars/i.test(l));
-  const endIdx = lines.findIndex((l, i) => i > startIdx && /^total\b/i.test(l));
+  // Only read between the "Particulars/Item" header (if present) and the "Total" line.
+  const startIdx = lines.findIndex(l => /\b(particulars|item\s*name|description)\b/i.test(l));
+  const endIdx = lines.findIndex((l, i) => i > startIdx && /^(grand\s*)?(total|sub\s*total|net\s*(?:amount|payable|total))\b/i.test(l));
   const body = lines.slice(startIdx + 1, endIdx === -1 ? undefined : endIdx);
 
   const rows = [];
@@ -770,7 +773,24 @@ function parseReceiptText(rawText) {
 
   for (const line of body) {
     if (hasLetters(line)) {
-      if (isMetadata(line) || isTaxOrTotal(line) || !isProductName(line)) {
+      if (isTaxOrTotal(line) || isMetadata(line)) {
+        current = null;
+        continue;
+      }
+
+      // Check for single-line item with trailing numbers, e.g. "Sugar 2 45 90" or "Milk ₹60"
+      const singleLineMatch = line.match(/^([A-Za-z][A-Za-z0-9 &'.()/-]{1,35}?)\s+(?:[₹$*Rs.]*\s*)(\d[\d.,\s₹$*x×=-]*)$/i);
+      if (singleLineMatch) {
+        const itemName = singleLineMatch[1].trim();
+        const nums = numbersIn(singleLineMatch[2]);
+        if (itemName.length >= 2 && nums.length > 0 && !isMetadata(itemName)) {
+          current = { name: itemName, nums };
+          rows.push(current);
+          continue;
+        }
+      }
+
+      if (!isProductName(line)) {
         current = null;
         continue;
       }
@@ -784,44 +804,89 @@ function parseReceiptText(rawText) {
   const items = rows
     .filter(r => r.nums.length)
     .map(({ name, nums }) => {
-      const price = nums[0];
-      const lineTotal = nums[nums.length - 1];
       let qty = 1;
+      let price = nums[0];
+      let lineTotal = nums[nums.length - 1];
 
-      if (nums.length >= 3) qty = nums[1];
-      else if (nums.length === 2 && price > 0) {
-        qty = Math.max(1, Math.round(lineTotal / price));
+      if (nums.length >= 3) {
+        // Support both [rate, qty, total] and [qty, rate, total]
+        if (Math.abs(nums[0] * nums[1] - lineTotal) <= 1) {
+          price = nums[0];
+          qty = nums[1] || 1;
+        } else {
+          qty = nums[0] || 1;
+          price = nums[1];
+        }
+      } else if (nums.length === 2 && price > 0) {
+        if (lineTotal >= price && Math.abs(Math.round(lineTotal / price) * price - lineTotal) <= 1) {
+          qty = Math.max(1, Math.round(lineTotal / price));
+        } else {
+          qty = Math.max(1, nums[0]);
+          price = nums[1];
+          lineTotal = qty * price;
+        }
+      } else {
+        price = lineTotal;
       }
 
       return { name, qty, price, lineTotal };
     });
 
-  // Total: "Net / Amount / 195" or "Net Amount: 195", otherwise the "Total" line.
+  // Extract bill total: prioritize Net Payable / Net Amount / Grand Total / Total
   let total = null;
-  const netIdx = lines.findIndex(l => /^net\b/i.test(l));
-  if (netIdx !== -1) {
-    total = numbersIn(lines.slice(netIdx, netIdx + 3).join(' '))[0] ?? null;
+  const totalPatterns = [
+    /^(?:net\s*(?:payable|amount|total|amt)|grand\s*total)\b/i,
+    /^total(?:\s*(?:amount|amt|due|payable))?\b/i,
+    /^(?:balance\s*due|amount\s*payable|sub\s*total)\b/i
+  ];
+
+  for (const pattern of totalPatterns) {
+    const idx = lines.findIndex(l => pattern.test(l));
+    if (idx !== -1) {
+      const sameLineNums = numbersIn(lines[idx]);
+      if (sameLineNums.length > 0) {
+        total = sameLineNums[sameLineNums.length - 1];
+        break;
+      }
+      const nextNums = numbersIn(lines.slice(idx, idx + 3).join(' '));
+      if (nextNums.length > 0) {
+        total = nextNums[0];
+        break;
+      }
+    }
   }
-  if (total === null) {
-    const totalIdx = lines.findIndex(l => /^total\b/i.test(l));
-    if (totalIdx !== -1) {
-      total = numbersIn(lines.slice(totalIdx, totalIdx + 2).join(' '))[0] ?? null;
+
+  const sum = Number(items.reduce((s, i) => s + (Number(i.qty) || 1) * (Number(i.price) || 0), 0).toFixed(2));
+  if (total === null && sum > 0) {
+    total = sum;
+  }
+
+  // If total was detected on the receipt but line items could not be separated,
+  // auto-populate a line item with the scanned bill total so it adds automatically.
+  if (total !== null && total > 0 && (items.length === 0 || sum === 0)) {
+    items.splice(0, items.length, { name: 'Scanned Bill Total', qty: 1, price: total, lineTotal: total });
+  }
+
+  // Detect customer name if written on receipt (e.g. "Customer: Raju", "To: Ramesh")
+  let detectedCustomer = null;
+  for (const line of lines) {
+    const custMatch = line.match(/(?:customer|cust|name|m\/s|client|shri|to)\s*[:\-]\s*([A-Za-z][A-Za-z\s]{1,30})/i);
+    if (custMatch && custMatch[1] && !/phone|mobile|fssai|bill|date|invoice|cash|credit|total/i.test(custMatch[1])) {
+      detectedCustomer = custMatch[1].trim();
+      break;
     }
   }
 
   const date = normalizeDate(text);
 
-  // Sanity check: items should add up to the bill total.
-  const sum = items.reduce((s, i) => s + i.lineTotal, 0);
   let notes = null;
-
-  if (!items.length) {
+  if (!items.length && total === null) {
     notes = 'Could not identify product rows confidently. Please review the receipt manually.';
-  } else if (total !== null && Math.abs(sum - total) > 1) {
-    notes = `Items add up to ${sum} but the bill total is ${total}. Please review.`;
+  } else if (total !== null && sum > 0 && Math.abs(sum - total) > 1) {
+    notes = `Detected bill total is ${total} (extracted items sum to ${sum}).`;
   }
 
-  return { items, total, date, notes };
+  return { items, total, date, notes, detectedCustomer };
 }
 
 app.post('/api/receipts/scan', requireDB, requireAuth, async (req, res) => {
@@ -1027,6 +1092,43 @@ app.post('/api/shops', async (req, res) => {
   }
 });
 
+app.put('/api/shops/:id', async (req, res) => {
+  try {
+    const shopId = Number(req.params.id);
+    const name = String(req.body?.name || '').trim();
+
+    if (!name) {
+      return res.status(400).json({ error: 'Shop name is required.' });
+    }
+
+    const result = await req.db.collection('shops').findOneAndUpdate(
+      { id: shopId, ownerId: req.user._id },
+      { $set: { name, updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+
+    const updatedShop = result?.value ?? result;
+    if (!updatedShop) {
+      return res.status(404).json({ error: 'Shop not found.' });
+    }
+
+    await req.db.collection('users').updateMany(
+      { role: 'customer', shopId },
+      { $set: { shopName: name } }
+    );
+
+    await req.db.collection('invitations').updateMany(
+      { shopId, ownerId: req.user._id },
+      { $set: { shopName: name } }
+    );
+
+    res.json({ shop: updatedShop, isLiveDB: true });
+  } catch (error) {
+    console.error('Shop update error:', error.message);
+    res.status(500).json({ error: 'Unable to update shop.' });
+  }
+});
+
 app.delete('/api/shops/:id', async (req, res) => {
   try {
     const result = await req.db.collection('shops').deleteOne({
@@ -1188,18 +1290,13 @@ app.post('/api/shops/:id/transactions', async (req, res) => {
   }
 });
 
-// NEW: assign (or change) the customer of an existing bill.
-// Use this for old bills that were saved without a customer.
-// PATCH /api/shops/:shopId/transactions/:txnId/customer   body: { "customerId": "<user id>" }
+// Assign, change, or unassign the customer of an existing bill.
+// PATCH /api/shops/:shopId/transactions/:txnId/customer   body: { "customerId": "<user id>" | "" }
 app.patch('/api/shops/:shopId/transactions/:txnId/customer', async (req, res) => {
   try {
     const shopId = Number(req.params.shopId);
     const txnId = Number(req.params.txnId);
-    const customerId = String(req.body?.customerId || '');
-
-    if (!ObjectId.isValid(customerId)) {
-      return res.status(400).json({ error: 'Invalid customer ID.' });
-    }
+    const customerIdStr = String(req.body?.customerId || '').trim();
 
     const shop = await req.db.collection('shops').findOne({
       id: shopId,
@@ -1220,7 +1317,16 @@ app.patch('/api/shops/:shopId/transactions/:txnId/customer', async (req, res) =>
       return res.status(400).json({ error: 'Payments cannot be reassigned.' });
     }
 
-    const customerIdStr = String(req.body?.customerId || '').trim();
+    if (!customerIdStr) {
+      const unassignRes = await req.db.collection('shops').findOneAndUpdate(
+        { id: shopId, ownerId: req.user._id, 'transactions.id': txnId },
+        { $set: { 'transactions.$.customerId': null, 'transactions.$.customerName': null } },
+        { returnDocument: 'after' }
+      );
+      const updatedShop = unassignRes?.value ?? unassignRes;
+      return res.json({ success: true, txnId, customerId: null, customerName: null, shop: updatedShop });
+    }
+
     let customer = null;
 
     if (ObjectId.isValid(customerIdStr)) {
@@ -1252,30 +1358,109 @@ app.patch('/api/shops/:shopId/transactions/:txnId/customer', async (req, res) =>
       );
     }
 
-    await req.db.collection('shops').updateOne(
+    const updateRes = await req.db.collection('shops').findOneAndUpdate(
       { id: shopId, ownerId: req.user._id, 'transactions.id': txnId },
-      { $set: { 'transactions.$.customerId': String(customer._id), 'transactions.$.customerName': customer.fullName } }
+      { $set: { 'transactions.$.customerId': String(customer._id), 'transactions.$.customerName': customer.fullName } },
+      { returnDocument: 'after' }
     );
+    const updatedShop = updateRes?.value ?? updateRes;
 
-    res.json({ success: true, txnId, customerId: String(customer._id), customerName: customer.fullName });
+    res.json({ success: true, txnId, customerId: String(customer._id), customerName: customer.fullName, shop: updatedShop });
   } catch (error) {
     console.error('Assign bill error:', error.message);
     res.status(500).json({ error: 'Could not assign bill to customer.' });
   }
 });
 
-app.delete('/api/shops/:shopId/transactions/:txnId', async (req, res) => {
+// Edit an existing non-payment transaction (items, total, date, notes, customerId).
+app.put('/api/shops/:shopId/transactions/:txnId', async (req, res) => {
   try {
-    const result = await req.db.collection('shops').updateOne(
-      { id: Number(req.params.shopId), ownerId: req.user._id },
-      { $pull: { transactions: { id: Number(req.params.txnId) } } }
-    );
+    const shopId = Number(req.params.shopId);
+    const txnId = Number(req.params.txnId);
+    const { date, items, total, notes, customerId } = req.body || {};
 
-    if (!result.matchedCount) {
+    const amount = Number(total);
+    if (!Number.isFinite(amount) || amount < 0) {
+      return res.status(400).json({ error: 'Enter a valid transaction amount.' });
+    }
+
+    const shop = await req.db.collection('shops').findOne({
+      id: shopId,
+      ownerId: req.user._id
+    });
+
+    if (!shop) {
       return res.status(404).json({ error: 'Shop not found.' });
     }
 
-    res.json({ success: true, txnId: Number(req.params.txnId) });
+    const existing = (shop.transactions || []).find(t => t.id === txnId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Transaction not found.' });
+    }
+    if (existing.isPayment) {
+      return res.status(400).json({ error: 'Payment records cannot be edited directly.' });
+    }
+
+    let linkedCustomerId = null;
+    let linkedCustomerName = null;
+    if (customerId) {
+      const custStr = String(customerId).trim();
+      if (ObjectId.isValid(custStr)) {
+        const customer = await req.db.collection('users').findOne({
+          _id: new ObjectId(custStr),
+          role: 'customer'
+        });
+        if (!customer) {
+          return res.status(400).json({ error: 'Customer was not found.' });
+        }
+        linkedCustomerId = String(customer._id);
+        linkedCustomerName = customer.fullName;
+      }
+    }
+
+    const updateRes = await req.db.collection('shops').findOneAndUpdate(
+      { id: shopId, ownerId: req.user._id, 'transactions.id': txnId },
+      {
+        $set: {
+          'transactions.$.date': normalizeDate(date) || existing.date || todayISO(),
+          'transactions.$.items': Array.isArray(items) ? items : existing.items,
+          'transactions.$.total': amount,
+          'transactions.$.notes': notes !== undefined ? (notes || null) : existing.notes,
+          'transactions.$.customerId': linkedCustomerId,
+          'transactions.$.customerName': linkedCustomerName
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    const updatedShop = updateRes?.value ?? updateRes;
+    const updatedTxn = (updatedShop?.transactions || []).find(t => t.id === txnId);
+
+    res.json({ success: true, transaction: updatedTxn, shop: updatedShop });
+  } catch (error) {
+    console.error('Transaction update error:', error.message);
+    res.status(500).json({ error: 'Unable to update transaction.' });
+  }
+});
+
+app.delete('/api/shops/:shopId/transactions/:txnId', async (req, res) => {
+  try {
+    const shopId = Number(req.params.shopId);
+    const txnId = Number(req.params.txnId);
+
+    const result = await req.db.collection('shops').findOneAndUpdate(
+      { id: shopId, ownerId: req.user._id },
+      { $pull: { transactions: { id: txnId } } },
+      { returnDocument: 'after' }
+    );
+
+    const updatedShop = result?.value ?? result;
+
+    if (!updatedShop) {
+      return res.status(404).json({ error: 'Shop not found.' });
+    }
+
+    res.json({ success: true, txnId, shop: updatedShop });
   } catch (error) {
     console.error('Transaction deletion error:', error.message);
     res.status(500).json({ error: 'Unable to delete transaction.' });
